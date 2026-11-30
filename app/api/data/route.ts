@@ -35,6 +35,26 @@ else if(action==='rename_project'){
   if(update.meta.changes!==1)throw Error('409:O nome da obra mudou. Atualize o painel e tente novamente.');
   return json({ok:true});
 }
+else if(action==='edit_project'){
+  if(!canRenameProject(u))throw Error('403:Somente o superadmin pode editar obras.');
+  const project=field(b,'project');
+  const before=await db().prepare('SELECT name,code,address FROM projects WHERE id=?').bind(project)
+    .first<{name:string;code:string;address:string}>();
+  if(!before)throw Error('404:Obra não encontrada.');
+  const after={name:field(b,'name'),code:field(b,'code',40),address:String(b.address??'').trim()};
+  if(after.address.length>300)throw Error('O endereço deve ter até 300 caracteres.');
+  if(before.name===after.name&&before.code===after.code&&before.address===after.address)return json({ok:true});
+  if(before.name!==b.previous_name||before.code!==b.previous_code||before.address!==b.previous_address)
+    throw Error('409:A obra mudou. Atualize o painel e tente novamente.');
+  const [update]=await db().batch([
+    db().prepare('UPDATE projects SET name=?,code=?,address=? WHERE id=? AND name=? AND code=? AND address IS ?')
+      .bind(after.name,after.code,after.address,project,before.name,before.code,before.address),
+    db().prepare('INSERT INTO audit SELECT ?,?,?,?,?,?,? WHERE changes()=1')
+      .bind(crypto.randomUUID(),u.id,'project.edit',project,JSON.stringify(before),JSON.stringify(after),now),
+  ]);
+  if(update.meta.changes!==1)throw Error('409:A obra mudou. Atualize o painel e tente novamente.');
+  return json({ok:true});
+}
 else if(action==='archive_project'||action==='restore_project'){
   if(u.role!=='owner')throw Error('403:Somente proprietário');
   const project=field(b,'project');
@@ -47,6 +67,56 @@ else if(action==='archive_project'||action==='restore_project'){
     ...(status==='archived'?[db().prepare('UPDATE whatsapp_groups SET active=0 WHERE project=?').bind(project)]:[]),
     log(u,status==='archived'?'project.archive':'project.restore',project,{status:current.status},{status}),
   ]);
+  return json({ok:true});
+}
+else if(action==='move_expense'||action==='edit_record'){
+  const fullEdit=action==='edit_record';
+  if(u.role!=='owner'||(fullEdit&&!canRenameProject(u)))throw Error('403:Alteração não permitida.');
+  const record=field(b,'id');
+  const current=await db().prepare(
+    'SELECT r.*, COALESCE(v.version,0) AS version FROM records r LEFT JOIN financial_versions v ON v.record_id=r.id WHERE r.id=?',
+  ).bind(record).first<any>();
+  if(!current)throw Error('404:Lançamento não encontrado.');
+  if(!fullEdit&&current.type!=='expense')throw Error('403:Somente despesas podem ser transferidas.');
+  const project=field(b,'project');
+  const before={
+    project:current.project,description:current.description,amount:current.amount,type:current.type,
+    category:current.category,supplier:current.supplier,date:current.date,
+  };
+  const after={...before,project};
+  if(fullEdit){
+    after.type=field(b,'type');
+    if(!['expense','income','operation'].includes(after.type))throw Error('Tipo inválido.');
+    after.description=field(b,'description',1000);
+    after.amount=after.type==='operation'?null:money(b.amount);
+    after.date=field(b,'date',10);
+    const date=new Date(after.date);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(after.date)||Number.isNaN(date.valueOf())||date.toISOString().slice(0,10)!==after.date)throw Error('Data inválida.');
+    after.category=field(b,'category');
+    after.supplier=b.supplier?field(b,'supplier'):null;
+    if(after.category!==before.category&&after.category!=='Sem categoria'&&
+      !await db().prepare('SELECT id FROM categories WHERE name=?').bind(after.category).first())throw Error('Categoria inválida.');
+    if(after.supplier&&after.supplier!==before.supplier&&
+      !await db().prepare('SELECT id FROM suppliers WHERE id=?').bind(after.supplier).first())throw Error('Fornecedor inválido.');
+    if(current.payment!=='unreported'&&(after.type!==before.type||after.amount!==before.amount))
+      throw Error('409:Valor e tipo estão bloqueados após o registro de pagamento.');
+  }
+  if(JSON.stringify(before)===JSON.stringify(after))return json({ok:true});
+  if(b.expected_version!==current.version)throw Error('409:O lançamento mudou. Atualize o painel e tente novamente.');
+  if(project!==before.project&&!await db().prepare("SELECT id FROM projects WHERE id=? AND status='active'").bind(project).first())
+    throw Error('409:Selecione uma obra ativa.');
+  const [update]=await db().batch([
+    db().prepare(`UPDATE records SET project=?,description=?,amount=?,type=?,category=?,supplier=?,date=?
+      WHERE id=? AND COALESCE((SELECT version FROM financial_versions WHERE record_id=?),0)=?
+      AND (project IS ? OR EXISTS(SELECT 1 FROM projects WHERE id=? AND status='active'))`)
+      .bind(after.project,after.description,after.amount,after.type,after.category,after.supplier,after.date,
+        record,record,current.version,project,project),
+    db().prepare(`INSERT INTO financial_versions(record_id,version) SELECT ?,1 WHERE changes()=1
+      ON CONFLICT(record_id) DO UPDATE SET version=financial_versions.version+1`).bind(record),
+    db().prepare('INSERT INTO audit SELECT ?,?,?,?,?,?,? WHERE changes()=1')
+      .bind(crypto.randomUUID(),u.id,fullEdit?'record.edit':'record.move',record,JSON.stringify(before),JSON.stringify(after),now),
+  ]);
+  if(update.meta.changes!==1)throw Error('409:O lançamento ou a obra mudou. Atualize o painel e tente novamente.');
   return json({ok:true});
 }
 else if(action==='record'){
