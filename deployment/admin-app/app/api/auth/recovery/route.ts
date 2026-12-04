@@ -1,9 +1,9 @@
 import {createHash,randomBytes} from 'node:crypto';
 import {cookies} from 'next/headers';
 import {AUTH_URL,PUBLIC_KEY} from '../../../../lib/session.mjs';
+import {resolveRecoveryOrigin} from '../../../../lib/recovery-origin.mjs';
 
 export const runtime='nodejs';
-const origin='https://zapiobra-admin.vercel.app';
 const verifierCookie='__Host-zapiobra_recovery';
 const cookieOptions={path:'/',httpOnly:true,secure:true,sameSite:'lax' as const};
 const reply=(body:object,status=200)=>Response.json(body,{status,headers:{'Cache-Control':'no-store'}});
@@ -16,7 +16,8 @@ async function auth(path:string,body:object,token?:string){
 }
 
 export async function POST(request:Request){
-  if(new URL(request.url).origin!==origin||request.headers.get('origin')!==origin)return reply({error:'Origem inválida.'},403);
+  const origin=resolveRecoveryOrigin(request);
+  if(!origin)return reply({error:'Origem inválida.'},403);
   try{
     const raw=await request.text();
     if(raw.length>4096)return reply({error:'Dados inválidos.'},400);
